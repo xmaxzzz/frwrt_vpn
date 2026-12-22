@@ -1,0 +1,480 @@
+#!/bin/sh
+# vpnbridge — прозрачный мост (eth0+eth1=br0) поверх существующего nikki/mihomo.
+# Перехват: кадры клиентов (порт downlink) с внешним адресом назначения и любой DNS
+# отдаются самой плате, дальше их забирает штатный TPROXY nikki.
+# Всё остальное (локальные адреса, ARP, DHCP, multicast) мост пересылает как коммутатор.
+
+BR=br0
+BK=/root/vpnbridge-backup
+PENDING=/etc/vpnbridge.pending
+NFT_FILE=/tmp/vpnbridge.nft
+MARK=0x100000
+TIMEOUT_DEF=600
+CONFIGS="network dhcp firewall uhttpd nikki"
+
+say() { echo "$*"; logger -t vpnbridge "$*" 2>/dev/null; }
+die() { say "ОШИБКА: $*"; exit 1; }
+g() { uci -q get "vpnbridge.main.$1"; }
+uptime_s() { cut -d. -f1 /proc/uptime; }
+joinl() { local o="" x; for x in "$@"; do o="${o:+$o, }$x"; done; echo "$o"; }
+
+# ---------- правила ----------
+body() { # $1 = MAC моста
+	local bm="$(g bypass_mac)"
+	cat <<EOF
+	set local4 { type ipv4_addr; flags interval; auto-merge; elements = { $(joinl $(g local_ip)) }; }
+	set bypass_mac { type ether_addr; ${bm:+elements = { $(joinl $bm) \};} }
+	chain divert {
+		counter meta mark set meta mark or $MARK meta pkttype set host ether daddr set $1 accept
+	}
+	chain from_clients {
+		ether saddr @bypass_mac counter accept
+		ether type ip6 meta l4proto { tcp, udp } th dport 53 counter drop comment "DNS по IPv6"
+		ether type ip6 ip6 daddr { ::, fe80::/10, ff00::/8, fc00::/7 } accept
+		ether type ip6 counter drop comment "внешний IPv6"
+		ether type != ip accept
+		ether daddr $1 accept
+		ip daddr 224.0.0.0/3 accept
+		meta l4proto { tcp, udp } th dport 53 counter jump divert
+		ip daddr @local4 accept
+		ip protocol icmp ip daddr 198.18.0.0/15 jump divert
+		ip protocol icmp counter $([ "$(g icmp)" = block ] && echo drop || echo accept)
+		meta l4proto { tcp, udp } jump divert
+		counter drop comment "прочие протоколы наружу"
+	}
+	chain to_clients {
+		ether type ip6 icmpv6 type nd-router-advert @th,48,16 != 0 counter drop comment "RA основного роутера"
+	}
+EOF
+}
+
+gen() { # $1 = backend
+	local up="$(g uplink)" down="$(g downlink)" mac="$(g mac)"
+	echo "table $1 vpnbridge {"
+	body "$mac"
+	if [ "$1" = bridge ]; then
+		cat <<EOF
+	chain prerouting {
+		type filter hook prerouting priority -300; policy accept;
+		iifname "$down" jump from_clients
+		iifname "$up" jump to_clients
+	}
+EOF
+	else
+		cat <<EOF
+	chain in_down { type filter hook ingress device "$down" priority 0; policy accept; jump from_clients; }
+	chain in_up { type filter hook ingress device "$up" priority 0; policy accept; jump to_clients; }
+EOF
+	fi
+	echo "}"
+	[ "$(g killswitch)" = 0 ] || cat <<EOF
+table inet vpnbridge {
+	chain forward {
+		type filter hook forward priority -10; policy accept;
+		meta mark & $MARK == $MARK meta l4proto tcp counter reject with tcp reset
+		meta mark & $MARK == $MARK counter drop
+	}
+}
+EOF
+}
+
+probe() { # $1 = backend: ядро умеет нужные выражения?
+	local hook='hook prerouting'
+	[ "$1" = netdev ] && hook='hook ingress device "lo"'
+	nft delete table "$1" vpnb_probe 2>/dev/null
+	nft -f - 2>/dev/null <<EOF || return 1
+table $1 vpnb_probe {
+	chain c {
+		type filter $hook priority 0; policy accept;
+		ether saddr 02:00:00:00:00:01 ip daddr 192.0.2.1 meta mark set 0x1 meta pkttype set host ether daddr set 02:00:00:00:00:02 accept
+		ether type ip6 icmpv6 type nd-router-advert @th,48,16 != 0 drop
+	}
+}
+EOF
+	nft delete table "$1" vpnb_probe
+}
+
+pick_backend() {
+	local b="$(g backend)"
+	case "$b" in bridge|netdev) echo "$b"; return;; esac
+	probe bridge && { echo bridge; return; }
+	probe netdev && { echo netdev; return; }
+	return 1
+}
+
+unload() {
+	local f
+	for f in bridge netdev inet; do nft delete table $f vpnbridge 2>/dev/null; done
+	return 0
+}
+
+sysctls() {
+	local k
+	# без этого Docker/br_netfilter прогоняет локальный трафик моста через файрвол
+	for k in net.bridge.bridge-nf-call-iptables net.bridge.bridge-nf-call-ip6tables net.bridge.bridge-nf-call-arptables \
+		net.ipv4.conf.all.send_redirects net.ipv4.conf.default.send_redirects net.ipv4.conf.$BR.send_redirects; do
+		sysctl -qw "$k=0" 2>/dev/null
+	done
+	# =1 (ставят WireGuard/Tailscale) — ядро отбрасывает пакеты TPROXY как поддельные
+	for k in all default $BR; do sysctl -qw "net.ipv4.conf.$k.src_valid_mark=0" 2>/dev/null; done
+	return 0
+}
+
+load() {
+	[ "$(g enabled)" = 1 ] || { unload; return 0; }
+	sysctls
+	local b i
+	b="$(pick_backend)" || die "ядро не поддерживает перехват на мосту (nft bridge/netdev)"
+	if [ "$b" = netdev ]; then # ingress требует, чтобы порты уже существовали
+		for i in 1 2 3 4 5 6 7 8 9 10; do
+			[ -e "/sys/class/net/$(g uplink)" ] && [ -e "/sys/class/net/$(g downlink)" ] && break; sleep 1
+		done
+	fi
+	# удаление старых таблиц и загрузка новых — одной транзакцией
+	{ for i in bridge netdev inet; do nft list table $i vpnbridge >/dev/null 2>&1 && echo "delete table $i vpnbridge"; done
+	  gen "$b"; } >"$NFT_FILE"
+	nft -f "$NFT_FILE" || die "правила не загрузились, см. $NFT_FILE"
+	say "правила загружены ($b)"
+}
+
+# ---------- проверки ----------
+lan_ports() {
+	local dev="$(uci -q get network.lan.device)" s
+	for s in $(uci -q show network | sed -n "s/^\(network\.[^.=]*\)=device$/\1/p"); do
+		[ "$(uci -q get $s.name)" = "$dev" ] && { uci -q get $s.ports; return; }
+	done
+	echo "$dev"
+}
+
+preflight() {
+	local bad=0 c up down
+	for c in uci nft yq ucode utpl ip; do command -v $c >/dev/null || { say "нет программы: $c"; bad=1; }; done
+	[ -x /etc/init.d/nikki ] || { say "nikki не установлен"; bad=1; }
+	[ "$(uci -q get nikki.config.enabled)" = 1 ] || { say "nikki выключен: сначала включите его и проверьте VPN"; bad=1; }
+	[ "$(uci -q get nikki.proxy.enabled)" = 1 ] || { say "в nikki выключен прозрачный прокси"; bad=1; }
+	pidof mihomo >/dev/null || { say "mihomo сейчас не запущен"; bad=1; }
+	up="$(uci -q get network.wan.device)"; down="$(lan_ports)"
+	[ "$(g enabled)" = 1 ] && { say "мост уже включён"; return 1; }
+	[ -n "$up" ] && [ -e "/sys/class/net/$up" ] || { say "не найден порт WAN ($up)"; bad=1; }
+	[ "$(echo $down | wc -w)" = 1 ] && [ -e "/sys/class/net/$down" ] && [ "$down" != "$up" ] || { say "ожидался один порт LAN, найдено: '$down'"; bad=1; }
+	pick_backend >/dev/null || { say "ядро не умеет перехват на мосту"; bad=1; }
+	nft -f - 2>/dev/null <<-EOF || { say "нет модуля nft tproxy (kmod-nft-tproxy)"; bad=1; }
+	table inet vpnb_probe {
+		chain c { type filter hook prerouting priority mangle; policy accept; ip saddr 192.0.2.1 meta l4proto tcp tproxy ip to :9 accept; }
+	}
+	EOF
+	nft delete table inet vpnb_probe 2>/dev/null
+	pidof dockerd >/dev/null && say "внимание: запущен Docker; параметры bridge-nf сбрасываются при старте моста"
+	[ $bad = 0 ] && say "проверка пройдена: $up = к роутеру, $down = к клиентам, перехват: $(pick_backend)"
+	return $bad
+}
+
+# ---------- бэкап ----------
+backup() {
+	local d="$BK/$(date +%Y%m%d-%H%M%S)" c
+	umask 077; mkdir -p "$d/config" || return 1
+	for c in $CONFIGS vpnbridge; do cp -p "/etc/config/$c" "$d/config/" 2>/dev/null; done
+	for c in $CONFIGS; do [ -f "/etc/config/$c" ] && [ ! -s "$d/config/$c" ] && return 1; done
+	cp -a /etc/nikki/profiles "$d/profiles" || return 1
+	cp -p /etc/avahi/avahi-daemon.conf "$d/" 2>/dev/null
+	ip addr >"$d/ip-addr.txt" 2>&1; ip route >"$d/ip-route.txt" 2>&1; nft list ruleset >"$d/nft.txt" 2>&1
+	sysupgrade -b "$d/sysupgrade-full.tar.gz" >/dev/null 2>&1
+	ln -sfn "$d" "$BK/current"
+	say "резервная копия: $d"
+}
+
+restore_files() {
+	local d="$BK/current" c
+	[ -d "$d/config" ] || return 1
+	for c in $CONFIGS; do [ -f "$d/config/$c" ] && cp -p "$d/config/$c" "/etc/config/$c"; done
+	[ -f "$d/avahi-daemon.conf" ] && cp -p "$d/avahi-daemon.conf" /etc/avahi/avahi-daemon.conf
+	uci -q set vpnbridge.main.enabled=0; uci -q commit vpnbridge
+	rm -f "$PENDING"; sync
+}
+
+net_ok() { # у lan есть устройство и (для DHCP) адрес
+	ubus call network.interface.lan status 2>/dev/null | jsonfilter -q -e '@["ipv4-address"][0].address' | grep -q .
+}
+
+restart_net() {
+	local d
+	/etc/init.d/network stop
+	sleep 1
+	# оставшийся от прежнего netifd мост новый netifd не подхватывает (NO_DEVICE)
+	for d in $BR "$(uci -q get network.lan.device)" br-lan; do
+		[ -d "/sys/class/net/$d/bridge" ] && ip link del "$d" 2>/dev/null
+	done
+	/etc/init.d/network start
+}
+
+restart_all() {
+	local s i try
+	for try in 1 2; do
+		restart_net
+		for i in $(seq 20); do net_ok && break 2; sleep 1; done
+		say "сеть не поднялась, попытка $try"
+	done
+	for s in firewall dnsmasq odhcpd uhttpd avahi-daemon nikki; do
+		[ -x "/etc/init.d/$s" ] && /etc/init.d/$s enabled && /etc/init.d/$s restart
+	done
+}
+
+# ---------- применение ----------
+set_network() {
+	local up="$1" down="$2" mac="$3" dev s
+	dev="$(uci -q get network.lan.device)"
+	# старый мост LAN заменяется на br0
+	for s in $(uci -q show network | sed -n "s/^network\.\([^.=]*\)=device$/\1/p"); do
+		if [ "$(uci -q get network.$s.name)" = "$dev" ] && [ "$(uci -q get network.$s.type)" = bridge ]; then uci delete "network.$s"; break; fi
+	done
+	uci -q batch <<-EOF
+		set network.vpnbr=device
+		set network.vpnbr.name='$BR'
+		set network.vpnbr.type='bridge'
+		add_list network.vpnbr.ports='$up'
+		add_list network.vpnbr.ports='$down'
+		set network.vpnbr.macaddr='$mac'
+		set network.vpnbr.stp='0'
+		set network.vpnbr.igmp_snooping='0'
+		set network.vpnbr.ipv6='0'
+		delete network.lan
+		set network.lan=interface
+		set network.lan.device='$BR'
+		set network.lan.proto='dhcp'
+		set network.lan.hostname='mihomo'
+	EOF
+	uci -q delete network.wan; uci -q delete network.wan6
+	uci commit network
+}
+
+set_services() {
+	local i=0 z d s f
+	# DHCP/RA платы выключены; dnsmasq остаётся локальным резолвером платы
+	uci -q set dhcp.lan=dhcp
+	uci -q batch <<-EOF
+		set dhcp.lan.interface='lan'
+		set dhcp.lan.ignore='1'
+		set dhcp.lan.dynamicdhcp='0'
+		set dhcp.lan.ra='disabled'
+		set dhcp.lan.dhcpv6='disabled'
+		set dhcp.lan.ndp='disabled'
+		set dhcp.@dnsmasq[0].rebind_protection='0'
+		set dhcp.@dnsmasq[0].domainneeded='0'
+		set dhcp.@dnsmasq[0].noresolv='0'
+	EOF
+	uci -q delete dhcp.@dnsmasq[0].local
+	uci commit dhcp
+
+	while z="$(uci -q get firewall.@zone[$i].name)"; do
+		if [ "$z" = lan ]; then
+			uci set "firewall.@zone[$i].input=ACCEPT"; uci set "firewall.@zone[$i].masq=0"; uci set "firewall.@zone[$i].forward=ACCEPT"
+		fi
+		i=$((i + 1))
+	done
+	uci commit firewall
+
+	if uci -q get uhttpd.addnode >/dev/null; then
+		d="$(uci -q get uhttpd.addnode.listen_http)"; d="${d##*:}"
+		uci -q delete uhttpd.addnode.listen_http
+		uci add_list "uhttpd.addnode.listen_http=0.0.0.0:${d:-9080}"
+		uci commit uhttpd
+	fi
+
+	# nikki: только режим перехвата и DNS; профили и узлы не трогаем
+	uci -q batch <<-EOF
+		set nikki.proxy.tcp_mode='tproxy'
+		set nikki.proxy.udp_mode='tproxy'
+		set nikki.proxy.lan_proxy='1'
+		set nikki.proxy.ipv4_proxy='1'
+		set nikki.proxy.ipv4_dns_hijack='1'
+		delete nikki.proxy.lan_inbound_interface
+		add_list nikki.proxy.lan_inbound_interface='lan'
+		set nikki.mixin.tun_enabled='0'
+		set nikki.mixin.dns_enabled='1'
+		set nikki.mixin.dns_ipv6='0'
+	EOF
+	# DNS-запросы самого mihomo — тоже через VPN (нужен отдельный резолвер для адресов серверов)
+	if [ "$(uci -q get nikki.mixin.dns_nameserver)" = 1 ] && [ "$(uci -q get nikki.@nameserver[1].type)" = proxy-server-nameserver ] \
+		&& [ "$(uci -q get nikki.@nameserver[1].enabled)" = 1 ]; then
+		uci set nikki.mixin.dns_respect_rules=1
+	else
+		say "внимание: DNS nikki настроен нестандартно, dns_respect_rules не включён"
+	fi
+	# локальные зоны — у основного роутера, без fake-ip
+	if [ "$(uci -q get nikki.mixin.dns_nameserver_policy)" != 1 ]; then
+		i=0; while uci -q get "nikki.@nameserver_policy[$i]" >/dev/null; do uci set "nikki.@nameserver_policy[$i].enabled=0"; i=$((i + 1)); done
+		uci set nikki.mixin.dns_nameserver_policy=1
+	fi
+	s=""; for d in $(g local_domain); do s="${s:+$s,}+.$d"; done
+	uci -q batch <<-EOF
+		set nikki.vpnbridge_local=nameserver_policy
+		set nikki.vpnbridge_local.enabled='1'
+		set nikki.vpnbridge_local.matcher='$s'
+		delete nikki.vpnbridge_local.nameserver
+		add_list nikki.vpnbridge_local.nameserver='udp://127.0.0.1:53#DIRECT'
+	EOF
+	f="$(uci -q get nikki.config.profile)"
+	case "$f" in file:*) f="/etc/nikki/profiles/${f#file:}";; *) f="";; esac
+	if [ "$(uci -q get nikki.mixin.fake_ip_filter)" != 1 ]; then
+		uci -q delete nikki.mixin.fake_ip_filters
+		[ -n "$f" ] && yq -M '.dns.fake-ip-filter[]' "$f" 2>/dev/null | while read -r d; do [ -n "$d" ] && [ "$d" != null ] && uci add_list "nikki.mixin.fake_ip_filters=$d"; done
+		uci set nikki.mixin.fake_ip_filter=1
+	fi
+	for d in $(g local_domain); do uci -q del_list "nikki.mixin.fake_ip_filters=+.$d"; uci add_list "nikki.mixin.fake_ip_filters=+.$d"; done
+	uci commit nikki
+
+	# Узел без UDP (naive): mihomo пропускает правило MATCH и отправляет UDP НАПРЯМУЮ.
+	# Последнее правило REJECT закрывает эту утечку; на остальное оно не влияет.
+	if [ -n "$f" ] && [ -f "$f" ]; then
+		case "$(yq -M '.rules[-1]' "$f")" in
+			MATCH,REJECT*) ;;
+			MATCH,*) yq -M -i '.rules += ["MATCH,REJECT"]' "$f" && say "в профиль добавлено последнее правило MATCH,REJECT" ;;
+			*) say "внимание: профиль не заканчивается правилом MATCH, проверьте UDP-утечку вручную" ;;
+		esac
+	else
+		say "внимание: профиль — подписка; для серверов без UDP добавьте последним правилом MATCH,REJECT"
+	fi
+}
+
+set_avahi() {
+	local f=/etc/avahi/avahi-daemon.conf
+	[ -x /usr/sbin/avahi-daemon ] && [ -f $f ] || { say "внимание: Avahi не установлен, mihomo.local работать не будет"; return; }
+	sed -i -e '/^#\{0,1\}\(host-name\|allow-interfaces\|use-ipv4\|use-ipv6\)=/d' \
+		-e "s/^\[server\]\$/[server]\nhost-name=mihomo\nallow-interfaces=$BR\nuse-ipv4=yes\nuse-ipv6=no/" $f
+	[ -x /etc/init.d/umdns ] && { /etc/init.d/umdns stop; /etc/init.d/umdns disable; } 2>/dev/null
+	/etc/init.d/avahi-daemon enable
+}
+
+apply() {
+	local t="${1:-$TIMEOUT_DEF}" up down mac
+	case "$t" in *[!0-9]*|'') die "время указывается в секундах";; esac
+	[ "$t" -ge 120 ] || die "минимум 120 секунд"
+	preflight || die "условия не выполнены, ничего не изменено"
+	up="$(uci -q get network.wan.device)"; down="$(lan_ports)"; mac="$(cat /sys/class/net/$up/address)"
+	backup || die "не удалось сделать резервную копию, ничего не изменено"
+	echo "$t" >"$PENDING"; sync
+	uci -q batch <<-EOF
+		set vpnbridge.main.uplink='$up'
+		set vpnbridge.main.downlink='$down'
+		set vpnbridge.main.mac='$mac'
+		set vpnbridge.main.enabled='1'
+		commit vpnbridge
+	EOF
+	set_network "$up" "$down" "$mac" && set_services && set_avahi
+	/etc/init.d/vpnbridge enable
+	cat <<EOF
+
+Переключаю сеть. Текущее соединение оборвётся.
+  * порт $up — в основной роутер, порт $down — к клиентам;
+  * плата получит адрес от роутера (MAC $mac), имя: mihomo.local
+  * проверьте интернет у клиента и выполните:  ssh root@mihomo.local vpnbridge confirm
+Без подтверждения за $t с (или при перезагрузке) старые настройки вернутся сами.
+EOF
+	/etc/init.d/vpnbridge restart
+}
+
+watchdog() {
+	local end cur
+	[ -f "$PENDING" ] || return 0
+	end=$(($(uptime_s) + $(cat "$PENDING")))
+	sleep 2
+	restart_all
+	load
+	net_ok || say "внимание: плата не получила адрес от роутера — проверьте, что кабель роутера в порту $(g uplink)"
+	say "мост включён, жду подтверждения (vpnbridge confirm)"
+	while [ -f "$PENDING" ]; do
+		[ "$(uptime_s)" -ge "$end" ] && { say "подтверждения нет — откат"; rollback; return; }
+		sleep 2
+	done
+	say "настройки подтверждены"
+}
+
+confirm() {
+	[ -f "$PENDING" ] || { echo "подтверждать нечего"; return 0; }
+	rm -f "$PENDING"; sync
+	echo "Готово: мост закреплён, после перезагрузки останется."
+}
+
+rollback() {
+	restore_files || die "нет резервной копии в $BK/current"
+	unload
+	restart_all
+	say "откат выполнен: вернулась прежняя схема WAN/LAN (профили и серверы сохранены)"
+}
+
+boot_guard() {
+	[ -f "$PENDING" ] || return 0
+	restore_files && say "перезагрузка без подтверждения — прежние настройки сети восстановлены"
+}
+
+# ---------- ядро ----------
+core_ok() { # ждём, пока nikki поднимет mihomo и перехват
+	local i
+	for i in $(seq 40); do pidof mihomo >/dev/null && nft list table inet nikki >/dev/null 2>&1 && return 0; sleep 1; done
+	return 1
+}
+
+install_core() { # $1 = новый бинарник
+	local new="$1" cur free
+	[ -f "$new" ] || die "нет файла $new"
+	cur="$(readlink -f "$(command -v mihomo)")"; [ -f "$cur" ] || die "не найден текущий mihomo"
+	cmp -s "$new" "$cur" && { say "ядро уже установлено"; return 0; }
+	chmod +x "$new"; "$new" -v >/dev/null 2>&1 || die "новое ядро не запускается на этой плате"
+	if [ -f /etc/nikki/run/config.yaml ]; then
+		"$new" -d /etc/nikki/run -t >/tmp/vpnbridge-core.log 2>&1 || die "новое ядро не принимает текущий конфиг, см. /tmp/vpnbridge-core.log"
+	fi
+	umask 077; mkdir -p "$BK/core"; umask 022
+	free="$(df -k "${cur%/*}" | awk 'END{print $(NF-2)}')"
+	[ "$free" -gt $(($(wc -c <"$new") / 512)) ] || die "мало места: свободно $free КБ"
+	[ -f "$BK/core/mihomo.orig" ] || cp -p "$cur" "$BK/core/mihomo.orig" || die "не удалось сохранить старое ядро"
+	cp "$new" "$cur.new" && chmod 755 "$cur.new" && sync && mv "$cur.new" "$cur" || die "не удалось записать ядро"
+	if [ "$(uci -q get nikki.config.enabled)" = 1 ]; then
+		/etc/init.d/nikki restart
+		sleep 2
+		core_ok || { say "с новым ядром nikki не поднялся"; rollback_core; return 1; }
+	fi
+	say "ядро: $(mihomo -v | head -1)"
+}
+
+rollback_core() {
+	local cur="$(readlink -f "$(command -v mihomo)")"
+	[ -f "$BK/core/mihomo.orig" ] || die "старое ядро не сохранено"
+	cp "$BK/core/mihomo.orig" "$cur.new" && chmod 755 "$cur.new" && mv "$cur.new" "$cur" && /etc/init.d/nikki restart
+	say "возвращено прежнее ядро: $(mihomo -v | head -1)"
+}
+
+status() {
+	echo "мост: $([ "$(g enabled)" = 1 ] && echo включён || echo выключен)$([ -f $PENDING ] && echo ' (НЕ ПОДТВЕРЖДЁН, будет откат)')"
+	ip addr show dev $BR 2>/dev/null | sed -n "s/^ *inet /адрес: /p"
+	echo "порты: $(g uplink) → роутер, $(g downlink) → клиенты"
+	echo "ядро: $(mihomo -v 2>/dev/null | head -1)"
+	echo "mihomo: $(pidof mihomo >/dev/null && echo работает || echo НЕ РАБОТАЕТ); перехват nikki: $(nft list table inet nikki >/dev/null 2>&1 && echo есть || echo НЕТ)"
+	echo "naive: $(pidof naive | wc -w) процессов; avahi: $(pidof avahi-daemon >/dev/null && echo работает || echo нет)"
+	echo "внешний IP через VPN: $(curl -4 -s -m 8 https://api.ipify.org || echo 'не определён')"
+	nft list ruleset 2>/dev/null | awk '/^table/{t=($3=="vpnbridge")} t&&/counter/{sub(/^[ \t]+/,"");print "  "$0}'
+}
+
+case "$1" in
+	preflight) preflight;;
+	backup) backup;;
+	apply) apply "$2";;
+	confirm) confirm;;
+	rollback) [ "$(g enabled)" = 1 ] || die "мост не включён"; rollback;;
+	status) status;;
+	rules) gen "${2:-$(pick_backend)}";;
+	install-core) install_core "$2";;
+	rollback-core) rollback_core;;
+	load) load;;
+	unload) unload;;
+	watchdog) watchdog;;
+	boot-guard) boot_guard;;
+	*) cat <<EOF
+vpnbridge preflight        проверить плату, ничего не менять
+vpnbridge apply [сек]      включить мост (автооткат через 600 с без confirm)
+vpnbridge confirm          закрепить настройки
+vpnbridge rollback         вернуть прежнюю схему WAN/LAN
+vpnbridge status           состояние и счётчики
+vpnbridge rollback-core    вернуть прежнее ядро mihomo
+EOF
+	;;
+esac
