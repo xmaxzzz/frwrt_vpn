@@ -1,0 +1,32 @@
+# Настройки моста. После правки: /etc/init.d/vpnbridge restart
+config bridge 'main'
+	option enabled '0'
+	# порты определяются при `vpnbridge apply`
+	option uplink ''
+	option downlink ''
+	option mac ''
+	# auto | bridge | netdev — таблица nftables, в которой делается перехват
+	option backend 'auto'
+	# 1 = если mihomo не работает, интернет клиентов закрыт (без утечек)
+	# 0 = если mihomo не работает, интернет идёт напрямую через основной роутер
+	option killswitch '1'
+	# direct = ping внешних IP идёт мимо VPN, block = ping внешних IP закрыт
+	option icmp 'direct'
+	# адреса, которые мост пропускает напрямую
+	list local_ip '0.0.0.0/8'
+	list local_ip '10.0.0.0/8'
+	list local_ip '100.64.0.0/10'
+	list local_ip '127.0.0.0/8'
+	list local_ip '169.254.0.0/16'
+	list local_ip '172.16.0.0/12'
+	list local_ip '192.168.0.0/16'
+	list local_ip '224.0.0.0/4'
+	list local_ip '240.0.0.0/4'
+	# локальные зоны: спрашиваются у основного роутера, а не через VPN
+	list local_domain 'lan'
+	list local_domain 'local'
+	list local_domain 'home.arpa'
+	list local_domain 'internal'
+	list local_domain 'localdomain'
+	# устройства за eth1, которым VPN не нужен (идут полностью напрямую)
+	# list bypass_mac 'aa:bb:cc:dd:ee:ff'

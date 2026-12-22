@@ -27,6 +27,8 @@
   http://192.168.2.1:9080/  (отдельный uhttpd, только LAN)  ──▶ дописывает узел в local.yaml
 ```
 
+> **Режим прозрачного моста** (без своей подсети, DHCP и NAT) — в [`bridge/`](bridge/README.md).
+
 ## Состав репозитория
 
 | Путь | Что это |
@@ -36,6 +38,7 @@
 | `scripts/setup-webform.sh` | ставит форму на отдельный LAN-only экземпляр uhttpd |
 | `scripts/setup-nikki-dns.sh` | чинит DNS-резолверы nikki (иначе `dns resolve failed`) |
 | `config/profile.example.yaml` | пример локального профиля nikki (плейсхолдеры, без секретов) |
+| `bridge/` | прозрачный мост + TPROXY: установка, откат, ядро с mieru / naive / TrustTunnel |
 | `install/INSTALL.md` | полная установка: nikki из GitHub-релиза (обход DPI) + настройка WAN/LAN |
 
 ## Быстрый старт (кратко)

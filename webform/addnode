@@ -9,6 +9,9 @@ SELF="/cgi-bin/addnode"
 
 urldecode() { local d="${1//+/ }"; printf '%b' "${d//%/\\x}"; }
 
+# percent-decoding without "+" -> space (userinfo, passwords)
+pctdecode() { local d="${1//\\/\\\\}"; printf '%b' "${d//%/\\x}"; }
+
 html_escape() {
   local s="$1"
   s="${s//&/&amp;}"; s="${s//</&lt;}"; s="${s//>/&gt;}"; s="${s//\"/&quot;}"
@@ -45,15 +48,99 @@ parse_link() {
   QUERY=""; case "$rest" in *\?*) QUERY="${rest#*\?}"; rest="${rest%%\?*}";; esac
   USERINFO=""; hostport="$rest"
   case "$rest" in *@*) USERINFO="${rest%@*}"; hostport="${rest##*@}";; esac
+  hostport="${hostport%%/*}"; rest_hostport="$hostport"
   HOST="${hostport%:*}"; PORT="${hostport##*:}"
   HOST="${HOST#[}"; HOST="${HOST%]}"
 }
 
+NAIVE_DIR="/etc/nikki/naive"
+NAIVE_BASE_PORT=20800
+
+json_escape() { local s="${1//\\/\\\\}"; printf '%s' "${s//\"/\\\"}"; }
+
+# first free local port for a naive instance
+naive_port() {
+  local p="$NAIVE_BASE_PORT"
+  while grep -qs "127.0.0.1:$p\"" "$NAIVE_DIR"/*.json; do p=$((p+1)); done
+  printf '%s' "$p"
+}
+
+# TrustTunnel deep link v1: tt://?<base64url TLV>, tag/length are QUIC varints.
+# Sets TT_* variables; returns non-zero on malformed data or an unknown version.
+b64hex() { # base64/base64url -> "xx xx ..." (stock OpenWrt has no base64 tool)
+  local a='ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/' s="${1//-/+}" i c x acc=0 bits=0 o="" h
+  s="${s//_//}"; s="${s%%=*}"
+  for ((i=0;i<${#s};i++)); do
+    c="${s:i:1}"; x="${a%%"$c"*}"; [ "${#x}" -lt 64 ] || return 1
+    acc=$(( ((acc << 6) | ${#x}) & 0xFFFFFF )); bits=$((bits+6))
+    if [ "$bits" -ge 8 ]; then bits=$((bits-8)); printf -v h '%02x ' $(( (acc >> bits) & 255 )); o="$o$h"; fi
+  done
+  printf '%s' "$o"
+}
+hexbin() { local x; for x in $1; do printf '%b' "\\x$x"; done; }
+varint() { # <pos in B[]> -> VAL, NEXT
+  local i="$1" n k
+  [ "$i" -lt "${#B[@]}" ] || return 1
+  n=$((1 << (16#${B[$i]} >> 6))); VAL=$((16#${B[$i]} & 63))
+  [ $((i+n)) -le "${#B[@]}" ] || return 1
+  for ((k=1;k<n;k++)); do VAL=$(((VAL<<8) | 16#${B[$((i+k))]})); done
+  NEXT=$((i+n))
+}
+parse_tt() {
+  local p="${1#*\?}" pos=0 tag len hex j k
+  case "$1" in *\?*) ;; *) return 1;; esac
+  # shellcheck disable=SC2207
+  B=($(b64hex "${p%%#*}")) || return 1
+  [ "${#B[@]}" -gt 0 ] || return 1
+  TT_VER=""; TT_HOST=""; TT_ADDR=""; TT_SNI=""; TT_USER=""; TT_PASS=""; TT_SKIP=0; TT_FP=""; TT_UP=1; TT_NAME=""
+  while [ "$pos" -lt "${#B[@]}" ]; do
+    varint "$pos" || return 1; tag=$VAL; pos=$NEXT
+    varint "$pos" || return 1; len=$VAL; pos=$NEXT
+    { [ "$len" -ge 0 ] && [ $((pos+len)) -le "${#B[@]}" ]; } || return 1
+    hex=""; for ((j=pos;j<pos+len;j++)); do hex="$hex\\x${B[$j]}"; done
+    k=$pos; pos=$((pos+len))
+    case "$tag" in
+      0) varint "$k" || return 1; TT_VER=$VAL;;
+      1) printf -v TT_HOST '%b' "$hex";;
+      2) [ -n "$TT_ADDR" ] || printf -v TT_ADDR '%b' "$hex";;
+      3) printf -v TT_SNI '%b' "$hex";;
+      5) printf -v TT_USER '%b' "$hex";;
+      6) printf -v TT_PASS '%b' "$hex";;
+      7) [ "${B[$k]}" = "00" ] || TT_SKIP=1;;
+      8) # certificate: pin by SHA-256 of the DER
+        if [ "${B[$k]}" = "2d" ]; then
+          TT_FP="$(printf '%b' "$hex" | awk '/BEGIN CERT/{f=1;next} /END CERT/{exit} f' | tr -d '\r\n')"
+          TT_FP="$(hexbin "$(b64hex "$TT_FP")" | sha256sum | cut -d' ' -f1)"
+        else TT_FP="$(printf '%b' "$hex" | sha256sum | cut -d' ' -f1)"; fi;;
+      9) varint "$k" || return 1; TT_UP=$VAL;;
+      12) printf -v TT_NAME '%b' "$hex";;
+    esac
+  done
+  [ "$TT_VER" = "1" ] && [ -n "$TT_HOST" ] && [ -n "$TT_ADDR" ] && [ -n "$TT_USER" ] && [ -n "$TT_PASS" ] || return 1
+  case "$TT_UP" in 1|2) ;; *) return 1;; esac
+  case "$TT_ADDR" in *:*) ;; *) return 1;; esac
+}
+
 do_add() {
   local link name base i nf e
-  link="$(printf '%s' "$1" | tr -d '[:space:]')"
+  link="$(printf '%s' "$1" | tr -d ' \t\r\n')"
   [ -n "$link" ] || redirect "empty"
-  parse_link "$link"
+  SCHEME="$(printf '%s' "${link%%://*}" | tr 'A-Z' 'a-z')"
+  if [ "$SCHEME" = "tt" ]; then
+    # no userinfo/fragment in tt:// — everything is inside the payload
+    parse_tt "$link" || redirect "badlink"
+    HOST="${TT_ADDR%:*}"; PORT="${TT_ADDR##*:}"; HOST="${HOST#[}"; HOST="${HOST%]}"; RAW_NAME="$TT_NAME"
+  else
+    parse_link "${SCHEME}://${link#*://}"
+    case "$SCHEME" in
+      mierus|mieru)
+        # mierus://user:pass@host?port=2012&protocol=TCP
+        case "$rest_hostport" in *:*) ;; *) HOST="$rest_hostport"; PORT="$(qp port "$QUERY")";; esac
+        PORT_RANGE=""; case "$PORT" in *-*) PORT_RANGE="$PORT"; PORT="${PORT%%-*}";; esac;;
+      naive+https|naive+quic)
+        case "$rest_hostport" in *:*) ;; *) HOST="$rest_hostport"; PORT=443;; esac;;
+    esac
+  fi
   { [ -n "$HOST" ] && [ -n "$PORT" ]; } || redirect "badlink"
   case "$PORT" in ''|*[!0-9]*) redirect "badport";; esac
 
@@ -140,6 +227,43 @@ do_add() {
       fi
       yq -n "$e" > "$nf" || redirect "parsefail"
       ;;
+    mierus|mieru)
+      local tr mux hs
+      case "$USERINFO" in *:*) ;; *) redirect "badlink";; esac
+      tr="$(qp protocol "$QUERY")"; [ -n "$tr" ] || tr="$(qp transport "$QUERY")"; tr="${tr:-TCP}"
+      case "$tr" in TCP|UDP) ;; *) redirect "badlink";; esac
+      mux="$(qp multiplexing "$QUERY")"; hs="$(qp handshake-mode "$QUERY")"
+      export MUSER="$(pctdecode "${USERINFO%%:*}")" PASS="$(pctdecode "${USERINFO#*:}")" TRANSPORT="$tr"
+      e='.name=strenv(NAME) | .type="mieru" | .server=strenv(SERVER) | .transport=strenv(TRANSPORT) | .username=strenv(MUSER) | .password=strenv(PASS) | .udp=true'
+      if [ -n "$PORT_RANGE" ]; then export PORT_RANGE; e="$e | .\"port-range\"=strenv(PORT_RANGE)"; else e="$e | .port=(strenv(PORT)|tonumber)"; fi
+      [ -n "$mux" ] && { export MUX="$mux"; e="$e | .multiplexing=strenv(MUX)"; }
+      [ -n "$hs" ] && { export HS="$hs"; e="$e | .\"handshake-mode\"=strenv(HS)"; }
+      yq -n "$e" > "$nf" || redirect "parsefail"
+      ;;
+    naive+https|naive+quic)
+      # separate naive process -> local socks5; TCP only
+      local lport conc
+      [ -x /usr/bin/naive ] || redirect "nonaive"
+      case "$USERINFO" in *:*) ;; *) redirect "badlink";; esac
+      mkdir -p "$NAIVE_DIR"; chmod 755 "$NAIVE_DIR"
+      lport="$(naive_port)"; conc="$(qp insecure-concurrency "$QUERY")"
+      case "$conc" in [1-8]) conc=", \"insecure-concurrency\": \"$conc\"";; *) conc="";; esac
+      ( umask 077
+        printf '{"listen": "socks://127.0.0.1:%s", "proxy": "%s://%s@%s:%s"%s}\n' "$lport" "${SCHEME#naive+}" \
+          "$(json_escape "$USERINFO")" "$(json_escape "$ORIGHOST")" "$PORT" "$conc" > "$NAIVE_DIR/$name.json" ) || redirect "writefail"
+      export LPORT="$lport"
+      yq -n '.name=strenv(NAME) | .type="socks5" | .server="127.0.0.1" | .port=(strenv(LPORT)|tonumber) | .udp=false' > "$nf" || redirect "parsefail"
+      /etc/init.d/naive-nodes start >/dev/null 2>&1
+      ;;
+    tt)
+      export TUSER="$TT_USER" PASS="$TT_PASS" SNI="${TT_SNI:-$TT_HOST}"
+      e='.name=strenv(NAME) | .type="trusttunnel" | .server=strenv(SERVER) | .port=(strenv(PORT)|tonumber) | .username=strenv(TUSER) | .password=strenv(PASS) | .udp=true | .sni=strenv(SNI)'
+      if [ -n "$TT_SNI" ] && [ "$TT_SNI" != "$TT_HOST" ]; then export TTH="$TT_HOST"; e="$e | .\"name-cert-verify\"=strenv(TTH)"; fi
+      [ "$TT_UP" = "2" ] && e="$e | .quic=true"
+      [ "$TT_SKIP" = "1" ] && e="$e | .\"skip-cert-verify\"=true"
+      [ -n "$TT_FP" ] && { export FP="$TT_FP"; e="$e | .fingerprint=strenv(FP)"; }
+      yq -n "$e" > "$nf" || redirect "parsefail"
+      ;;
     *)
       redirect "unsupported"
       ;;
@@ -158,6 +282,9 @@ do_del() {
   [ -n "$name" ] || redirect "noname"
   NAME="$name" yq -i 'del(.proxies[] | select(.name == strenv(NAME)))' "$PROFILE"
   NAME="$name" yq -i '(.proxy-groups[] | select(.name == "PROXY") | .proxies) |= map(select(. != strenv(NAME)))' "$PROFILE"
+  if [ -f "$NAIVE_DIR/$name.json" ]; then
+    rm -f "$NAIVE_DIR/$name.json"; /etc/init.d/naive-nodes restart >/dev/null 2>&1
+  fi
   reload_nikki
   redirect "deleted"
 }
@@ -181,7 +308,8 @@ render() {
   case "$msg" in
     added)       t="✓ Сервер добавлен."; cls="ok";;
     deleted)     t="✓ Сервер удалён."; cls="ok";;
-    unsupported) t="✗ Поддерживаются только vless:// , hysteria2:// , trojan://"; cls="err";;
+    unsupported) t="✗ Поддерживаются vless, hysteria2, trojan, mierus, naive+https, tt"; cls="err";;
+    nonaive)     t="✗ На плате нет программы naive (/usr/bin/naive)."; cls="err";;
     badlink)     t="✗ Не удалось разобрать ссылку."; cls="err";;
     badport)     t="✗ Некорректный порт в ссылке."; cls="err";;
     empty)       t="✗ Пустая ссылка."; cls="err";;
@@ -255,7 +383,7 @@ HTML
 <form method="post">
 <input type="hidden" name="action" value="add">
 <label>Ссылка на сервер</label>
-<textarea name="link" rows="3" required placeholder="vless://... | hysteria2://... | trojan://..."></textarea>
+<textarea name="link" rows="3" required placeholder="vless:// hysteria2:// trojan:// mierus:// naive+https:// tt://"></textarea>
 <label>Имя (необязательно)</label>
 <input name="name" placeholder="если пусто — возьму из ссылки (после #)">
 <button type="submit">Добавить сервер</button>
@@ -265,7 +393,7 @@ $sw_block
 <table><thead><tr><th>Имя</th><th>Тип</th><th>Сервер</th><th></th></tr></thead><tbody>
 $rows
 </tbody></table>
-<p class="note">Поддерживаются: <code>vless://</code> (tls/reality/ws/grpc), <code>hysteria2://</code>, <code>trojan://</code>.<br>
+<p class="note">Поддерживаются: <code>vless://</code> (tls/reality/ws/grpc), <code>hysteria2://</code>, <code>trojan://</code>, <code>mierus://</code>, <code>naive+https://</code> (только TCP), <code>tt://</code> (TrustTunnel).<br>
 nikki сейчас: $state</p>
 </body></html>
 HTML
